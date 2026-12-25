@@ -2,7 +2,7 @@
 
 Find free food near you in Massachusetts. Type a zip code or town and see the nearest food pantries, soup kitchens and mobile pantries on a map, closest first.
 
-**Live site:** https://alvin-po.github.io/free-food-finder/
+**Live site:** https://alvin-pl.github.io/free-food-finder/
 
 ## How it works
 - **Input:** listings from the Feed America data feed, plus the zip code or town you type.
