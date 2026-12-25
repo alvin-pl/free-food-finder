@@ -20,6 +20,12 @@
   .types { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; }
   .types label { display: flex; align-items: center; gap: 5px; }
   .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .live { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 7px; font-size: 13px; font-weight: 600; margin-top: 3px; }
+  .live.open { color: #1f7a4d; }   .live.open .dot { background: #22a35a; box-shadow: 0 0 0 3px #22a35a33; }
+  .live.soon { color: #8a5d00; }   .live.soon .dot { background: #e0a800; box-shadow: 0 0 0 3px #e0a80033; }
+  .live.closed { color: #6b7280; } .live.closed .dot { background: #9ca3af; }
+  .live .note { font-weight: 400; color: var(--muted); }
+  .live .late { font-weight: 600; color: var(--warn); }
   main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(280px, 400px) 1fr; }
   #side { overflow-y: auto; border-right: 1px solid var(--line); background: var(--panel); }
   #status { padding: 10px 16px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--line); }
@@ -101,6 +107,7 @@ const ZIPS = {"01001":[42.0702,-72.6227,"Agawam"],"01002":[42.3671,-72.4646,"Amh
 let listings = [];        // every place we pulled
 let origin = null;        // the spot the person typed: { lat, lng, label }
 let markers = [];         // the pins currently on the map
+let liveRows = [];        // the open/closed lights currently in the list, so we can update them every minute
 
 const $ = id => document.getElementById(id);
 const typeOf = key => TYPES.find(t => t.key === key) || { key, label: key.replace(/_/g, " "), color: "#555", on: true };
@@ -150,7 +157,7 @@ function clean(rows) {
     id: String(r.id), name: (r.name || "").trim(), type: (r.resource_type || "").trim(),
     address: [r.address, r.city, r.state, r.zip].filter(Boolean).join(", "),
     lat: parseFloat(r.lat), lng: parseFloat(r.lng), phone: (r.phone || "").trim(), website: (r.website || "").trim(),
-    hours: hoursText(r), verified: (r.last_verified_date || "").slice(0, 10)
+    hours: hoursText(r), partial: !!r.hours_note, verified: (r.last_verified_date || "").slice(0, 10)
   })).filter(p => p.name && isFinite(p.lat) && isFinite(p.lng) && p.lat > 41 && p.lat < 43.2 && p.lng > -73.7 && p.lng < -69.7
                && TYPES.some(t => t.key === p.type) && !seen.has(p.id) && seen.add(p.id));
 }
@@ -163,6 +170,78 @@ function hoursText(r) {
   }
   return (r.hours_fragment || r.hours_note || "").toString().trim();
 }
+
+// ---------- PROCESS part 2: open now ----------
+// Parse = read text and pull out the pieces the code needs. "Friday 9:00am - 2:00pm" becomes
+// { day: 5, start: 540, end: 840 }: day 0 is Sunday, and times are minutes after midnight (540 = 9:00 AM).
+const DAY_NAMES = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+const DAY_RE = "\\b(?:sun|mon|tues?|wed(?:nes)?|thu(?:rs?)?|fri|sat(?:ur)?)(?:day)?s?\\.?(?![a-z])";
+const TIME_RE = "(\\d{1,2}(?::\\d{2})?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)?|noon)";
+const SLOT_RE = new RegExp("((?:" + DAY_RE + ")(?:\\s*(?:-|–|to|,|&|and|/)\\s*(?:" + DAY_RE + "))*)[\\s:,]*" + TIME_RE + "\\s*(?:-|–|to)\\s*" + TIME_RE, "gi");
+const CLOSING_SOON = 30;                                   // minutes before closing that the light turns yellow
+
+const dayNum = w => DAY_NAMES.indexOf(w.slice(0, 3).toLowerCase());
+function parseDays(text) {                                 // "Mon - Wed, Fri" -> [1, 2, 3, 5]
+  const words = [...text.matchAll(new RegExp(DAY_RE, "gi"))], days = new Set();
+  words.forEach((w, i) => {
+    const d = dayNum(w[0]); days.add(d);
+    if (i && /-|–|to/i.test(text.slice(words[i - 1].index + words[i - 1][0].length, w.index)))
+      for (let x = dayNum(words[i - 1][0]); x !== d; x = (x + 1) % 7) days.add(x);
+  });
+  return [...days];
+}
+function toMinutes(t, fallbackAmPm) {                      // "4:30 pm" -> 990
+  t = t.toLowerCase().replace(/[.\s]/g, "");
+  if (t === "noon") return { min: 720, ampm: "pm" };
+  const m = t.match(/^(\d{1,2})(?::(\d{2}))?(am|pm)?$/);
+  const ampm = m && (m[3] || fallbackAmPm);
+  if (!m || !ampm || +m[1] > 12) return null;              // no am/pm anywhere: too risky to guess
+  return { min: (+m[1] % 12 + (ampm === "pm" ? 12 : 0)) * 60 + +(m[2] || 0), ampm, guessed: !m[3] };
+}
+function parseHours(text) {
+  if (!text || /\b(1st|2nd|3rd|4th|5th|first|second|third|fourth|last|every other|appointment)\b/i.test(text)) return null;
+  const slots = [];
+  for (const m of text.matchAll(SLOT_RE)) {
+    const end = toMinutes(m[3]); if (!end) continue;
+    let start = toMinutes(m[2], end.ampm); if (!start) continue;
+    if (start.guessed && start.min > end.min) start = toMinutes(m[2], "am");   // "10 - 2pm" means 10 AM
+    if (start.min >= end.min) continue;
+    parseDays(m[1]).forEach(day => slots.push({ day, start: start.min, end: end.min }));
+  }
+  return slots.length ? slots : null;
+}
+function clock(min) { const h = Math.floor(min / 60), m = min % 60; return (h % 12 || 12) + ":" + String(m).padStart(2, "0") + (h < 12 ? " AM" : " PM"); }
+
+// Compare the listed hours to the clock right now.
+function liveStatus(p, now = new Date()) {
+  const slots = parseHours(p.hours); if (!slots) return null;
+  const day = now.getDay(), min = now.getHours() * 60 + now.getMinutes();
+  const open = slots.find(s => s.day === day && min >= s.start && min < s.end);
+  if (open) return { state: open.end - min <= CLOSING_SOON ? "soon" : "open", left: open.end - min, end: open.end };
+  for (let k = 0; k <= 7; k++) {                           // find the next listed opening, up to a week ahead
+    const d = (day + k) % 7;
+    const s = slots.filter(s => s.day === d && (k || s.start > min)).sort((a, b) => a.start - b.start)[0];
+    if (s) return { state: "closed", inDays: k, day: d, start: s.start };
+  }
+  return null;
+}
+// Draw the light. Drive time is a rough guess (5 minutes plus 3 per mile, about city driving), not real traffic.
+function paintLive(node, p) {
+  const s = liveStatus(p); node.textContent = ""; node.hidden = !s; if (!s) return;
+  node.className = "live " + s.state;
+  let label, note = "";
+  if (s.state === "open") { label = "Open now"; note = "closes " + clock(s.end); }
+  else if (s.state === "soon") { label = "Closing soon"; note = "closes in " + s.left + " min"; }
+  else {
+    label = "Closed now";
+    note = "opens " + (s.inDays === 0 ? "today" : s.inDays === 1 ? "tomorrow" : s.inDays === 7 ? "next " + DAY_NAMES[s.day][0].toUpperCase() + DAY_NAMES[s.day].slice(1) : DAY_NAMES[s.day][0].toUpperCase() + DAY_NAMES[s.day].slice(1)) + " " + clock(s.start);
+    if (p.partial) note += " · may also open other days";
+  }
+  node.append(el("span", "dot"), el("span", "", label), el("span", "note", note));
+  const drive = Math.round(5 + p.miles * 3);
+  if (s.state !== "closed" && s.left < drive) node.append(el("span", "late", "About " + drive + " min away. You may not make it."));
+}
+setInterval(() => liveRows.forEach(r => paintLive(r.node, r.p)), 60e3);   // keep the lights current
 
 // Backup path: read a file the person saved by hand (JSON or CSV).
 function parseCSV(text) {
@@ -251,7 +330,7 @@ function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.
 function link(text, href) { const a = el("a", "", text); a.href = href; a.target = "_blank"; a.rel = "noopener"; return a; }
 function show() {
   const list = $("list"); list.textContent = "";
-  markers.forEach(m => m.remove()); markers = [];
+  markers.forEach(m => m.remove()); markers = []; liveRows = [];
   if (!listings.length) return;
   if (!origin) { $("status").className = ""; $("status").textContent = listings.length.toLocaleString() + " places loaded. Type a zip code or town to see the nearest ones."; return; }
   const found = nearest();
@@ -265,7 +344,8 @@ function show() {
     const row = el("div", "row1"); row.append(el("span", "name", p.name), el("span", "dist", p.miles.toFixed(1) + " mi")); li.append(row);
     const badge = el("div", "badge", t.label.split(" (")[0]); badge.style.color = t.color; li.append(badge);
     li.append(el("div", "meta", p.address));
-    li.append(el("div", "meta", p.hours ? "Hours: " + p.hours : "Hours not listed"));
+    const live = el("div"); paintLive(live, p); liveRows.push({ node: live, p }); li.append(live);
+    li.append(el("div", "meta", p.hours ? "Listed hours: " + p.hours : "Hours not listed"));
     const links = el("div", "links");
     if (p.phone) links.append(link(p.phone, "tel:" + p.phone.replace(/[^\d+]/g, "")));
     if (/^https?:\/\//i.test(p.website)) links.append(link("Website", p.website));
