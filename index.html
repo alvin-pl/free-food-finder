@@ -198,15 +198,24 @@ function toMinutes(t, fallbackAmPm) {                      // "4:30 pm" -> 990
   if (!m || !ampm || +m[1] > 12) return null;              // no am/pm anywhere: too risky to guess
   return { min: (+m[1] % 12 + (ampm === "pm" ? 12 : 0)) * 60 + +(m[2] || 0), ampm, guessed: !m[3] };
 }
+// 24-hour clock = times written 0:00 to 23:59, so 16:00 is 4 PM.
+function to24(t) { const m = t.trim().match(/^(\d{1,2}):(\d{2})$/); return m && +m[1] < 24 && +m[2] < 60 ? +m[1] * 60 + +m[2] : null; }
 function parseHours(text) {
   if (!text || /\b(1st|2nd|3rd|4th|5th|first|second|third|fourth|last|every other|appointment)\b/i.test(text)) return null;
   const slots = [];
   for (const m of text.matchAll(SLOT_RE)) {
-    const end = toMinutes(m[3]); if (!end) continue;
-    let start = toMinutes(m[2], end.ampm); if (!start) continue;
-    if (start.guessed && start.min > end.min) start = toMinutes(m[2], "am");   // "10 - 2pm" means 10 AM
-    if (start.min >= end.min) continue;
-    parseDays(m[1]).forEach(day => slots.push({ day, start: start.min, end: end.min }));
+    let start, end;
+    const e = toMinutes(m[3]);
+    if (e) {                                               // has AM/PM: "9:00am - 2:00pm"
+      let st = toMinutes(m[2], e.ampm); if (!st) continue;
+      if (st.guessed && st.min > e.min) st = toMinutes(m[2], "am");   // "10 - 2pm" means 10 AM
+      start = st.min; end = e.min;
+    } else {                                               // 24-hour clock: "09:00-16:00"
+      start = to24(m[2]); end = to24(m[3]); if (start == null || end == null) continue;
+      if (end <= start && end < 780) end += 720;           // "8:30 - 4:00" means 8:30 AM to 4 PM
+    }
+    if (start >= end) continue;                            // skips overnight hours like 23:00-00:30
+    parseDays(m[1]).forEach(day => slots.push({ day, start, end }));
   }
   return slots.length ? slots : null;
 }
