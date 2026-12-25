@@ -111,8 +111,8 @@ const map = typeof L !== "undefined" ? L.map("map").setView([42.2, -71.7], 8) : 
 if (!map) { $("map").style.padding = "20px"; $("map").textContent = "The map could not load here. The list still works. Download this file and open it in your browser to see the map."; }
 // Map tiles = the small square images that make up the map background. Two free sources, in case one is down.
 if (map) {
-  const esri = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}", {
-    maxZoom: 19, attribution: "Tiles &copy; Esri and its data providers" });
+  const esri = L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
+    maxZoom: 19, attribution: "&copy; OpenStreetMap contributors &copy; CARTO" });
   const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' });
   esri.addTo(map);
