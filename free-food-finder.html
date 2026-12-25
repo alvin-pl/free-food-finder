@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Free Food Finder</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  :root { --bg:#f5f7f4; --panel:#ffffff; --fg:#17231c; --muted:#5d6b62; --line:#d9e0da; --go:#1f7a4d; --go-soft:#e3f2e9; --warn:#a4541a;
+          --pantry:#1f7a4d; --kitchen:#c2551d; --mobile:#2a62c4; --bank:#6b5aa8; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--fg); display: flex; flex-direction: column; }
+  header { padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; }
+  h1 { font-size: 18px; margin: 0; }
+  h1 small { display: block; font-weight: 400; font-size: 12px; color: var(--muted); }
+  form { display: flex; gap: 6px; flex: 1 1 260px; max-width: 420px; }
+  input[type=text] { flex: 1; min-width: 0; font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+  button { font: 600 14px system-ui, sans-serif; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--go); background: var(--go); color: #fff; cursor: pointer; }
+  .types { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; }
+  .types label { display: flex; align-items: center; gap: 5px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(280px, 400px) 1fr; }
+  #side { overflow-y: auto; border-right: 1px solid var(--line); background: var(--panel); }
+  #status { padding: 10px 16px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--line); }
+  #status.warn { color: var(--warn); }
+  #list { list-style: none; margin: 0; padding: 0; }
+  #list li { padding: 12px 16px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  #list li:hover, #list li.on { background: var(--go-soft); }
+  .row1 { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
+  .name { font-weight: 600; }
+  .dist { font-weight: 700; color: var(--go); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .meta { font-size: 13px; color: var(--muted); margin-top: 2px; }
+  .badge { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
+  .links { margin-top: 5px; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; }
+  a { color: var(--go); }
+  #map { min-height: 300px; background: #dfe6e1; }
+  #manual { padding: 14px 16px; border-bottom: 1px solid var(--line); background: #fff7ee; font-size: 14px; }
+  #manual ol { margin: 6px 0 8px; padding-left: 20px; }
+  footer { padding: 7px 16px; font-size: 11px; color: var(--muted); background: var(--panel); border-top: 1px solid var(--line); }
+  [hidden] { display: none !important; }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; grid-template-rows: 42vh 1fr; } #map { order: -1; } #side { border-right: 0; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Free Food Finder<small>Massachusetts food pantries and free meals, nearest first</small></h1>
+  <form id="where">
+    <input type="text" id="place" placeholder="Zip code or town, like 02131 or Roslindale" aria-label="Zip code or town" autocomplete="postal-code">
+    <button type="submit">Find food</button>
+  </form>
+  <div class="types" id="types"></div>
+</header>
+<main>
+  <div id="side">
+    <div id="manual" hidden>
+      <b>The app could not pull the listings by itself.</b> Your browser blocked the request, which can happen when a page is opened as a file. You can load the data by hand:
+      <ol>
+        <li>Open <a id="manualLink" target="_blank" rel="noopener">this data link</a> in a new tab.</li>
+        <li>Save that page as a file (Ctrl+S, or Cmd+S on a Mac).</li>
+        <li>Choose the saved file here: <input type="file" id="file" accept=".csv,.json,.txt" multiple></li>
+      </ol>
+    </div>
+    <div id="status">Pulling listings…</div>
+    <ul id="list"></ul>
+  </div>
+  <div id="map"></div>
+</main>
+<footer>
+  Listings: Feed America Food-Assistance Directory (EIN 92-1761881), <a href="https://feedam.org/research" target="_blank" rel="noopener">feedam.org/research</a>, license CC BY 4.0. Filtered here to Massachusetts pantries, soup kitchens, mobile pantries, and food banks.
+  Hours and details can be out of date, so call before you go.
+</footer>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+/* =====================================================================
+   FREE FOOD FINDER, step 1
+   INPUT   1) listings pulled from a public data feed (an "API")
+           2) a zip code or town the person types
+   PROCESS turn the place into coordinates, measure the distance to
+           every listing, sort nearest first
+   OUTPUT  pins on a map and a list
+   ===================================================================== */
+
+// ---------- Settings ----------
+// API = a web address that returns data instead of a web page.
+const API = "https://feedam.org/api/resources/bulk";
+const TYPES = [
+  { key: "food_pantry",   label: "Food pantry",   color: "#1f7a4d", on: true,  required: true },
+  { key: "soup_kitchen",  label: "Soup kitchen",  color: "#c2551d", on: true },
+  { key: "mobile_pantry", label: "Mobile pantry", color: "#2a62c4", on: true },
+  { key: "food_bank",     label: "Food bank (supplies pantries, usually not walk-in)", color: "#6b5aa8", on: false }
+];
+const MAX_RESULTS = 40;
+const CACHE_KEY = "fff-listings-v1", CACHE_HOURS = 24;   // cache = a saved copy, so we don't re-download on every visit
+
+// Zip code -> [latitude, longitude, town]. Built from US Postal Service zip data.
+const ZIPS = {"01001":[42.0702,-72.6227,"Agawam"],"01002":[42.3671,-72.4646,"Amherst"],"01003":[42.3919,-72.5248,"Amherst"],"01004":[42.3845,-72.5132,"Amherst"],"01005":[42.4097,-72.1084,"Barre"],"01007":[42.2751,-72.411,"Belchertown"],"01008":[42.1829,-72.9361,"Blandford"],"01009":[42.2061,-72.3405,"Bondsville"],"01010":[42.1165,-72.1885,"Brimfield"],"01011":[42.2794,-72.9888,"Chester"],"01012":[42.3923,-72.8256,"Chesterfield"],"01013":[42.1487,-72.6079,"Chicopee"],"01014":[42.1707,-72.6048,"Chicopee"],"01020":[42.1764,-72.5761,"Chicopee"],"01021":[42.1707,-72.6048,"Chicopee"],"01022":[42.1934,-72.5544,"Chicopee"],"01026":[42.4633,-72.9202,"Cummington"],"01027":[42.2668,-72.669,"Easthampton"],"01028":[42.0672,-72.5056,"East Longmeadow"],"01029":[42.1909,-73.0517,"East Otis"],"01030":[42.0718,-72.6751,"Feeding Hills"],"01031":[42.3322,-72.1986,"Gilbertville"],"01032":[42.4404,-72.7995,"Goshen"],"01033":[42.2557,-72.52,"Granby"],"01034":[42.1127,-72.952,"Granville"],"01035":[42.3606,-72.5715,"Hadley"],"01036":[42.0648,-72.4318,"Hampden"],"01037":[42.3479,-72.2253,"Hardwick"],"01038":[42.3844,-72.6167,"Hatfield"],"01039":[42.3818,-72.7032,"Haydenville"],"01040":[42.202,-72.6262,"Holyoke"],"01041":[42.2043,-72.6162,"Holyoke"],"01050":[42.2653,-72.8733,"Huntington"],"01053":[42.3543,-72.7034,"Leeds"],"01054":[42.4682,-72.4993,"Leverett"],"01056":[42.1728,-72.471,"Ludlow"],"01057":[42.101,-72.3196,"Monson"],"01059":[42.4104,-72.5309,"North Amherst"],"01060":[42.3223,-72.6313,"Northampton"],"01061":[42.3696,-72.636,"Northampton"],"01062":[42.3219,-72.6928,"Florence"],"01063":[42.3179,-72.6402,"Northampton"],"01066":[42.4112,-72.6223,"North Hatfield"],"01068":[42.348,-72.0513,"Oakham"],"01069":[42.1762,-72.3288,"Palmer"],"01070":[42.5144,-72.9183,"Plainfield"],"01071":[42.1471,-72.8403,"Russell"],"01072":[42.482,-72.4213,"Shutesbury"],"01073":[42.2247,-72.7194,"Southampton"],"01074":[42.3854,-72.0954,"South Barre"],"01075":[42.2375,-72.5811,"South Hadley"],"01077":[42.0511,-72.7706,"Southwick"],"01079":[42.1929,-72.3296,"Thorndike"],"01080":[42.1819,-72.3624,"Three Rivers"],"01081":[42.0627,-72.2046,"Wales"],"01082":[42.2618,-72.2583,"Ware"],"01083":[42.204,-72.1994,"Warren"],"01084":[42.3903,-72.8709,"West Chesterfield"],"01085":[42.1251,-72.7495,"Westfield"],"01086":[42.1734,-72.848,"Westfield"],"01088":[42.3906,-72.6469,"West Hatfield"],"01089":[42.1151,-72.6411,"West Springfield"],"01090":[42.1707,-72.6048,"West Springfield"],"01092":[42.2029,-72.229,"West Warren"],"01093":[42.4427,-72.6525,"Whately"],"01094":[42.3582,-72.1408,"Wheelwright"],"01095":[42.1245,-72.4464,"Wilbraham"],"01096":[42.4085,-72.778,"Williamsburg"],"01097":[42.164,-72.8295,"Woronoco"],"01098":[42.3902,-72.9472,"Worthington"],"01101":[42.1015,-72.5898,"Springfield"],"01102":[42.1707,-72.6048,"Springfield"],"01103":[42.1029,-72.5887,"Springfield"],"01104":[42.1288,-72.5778,"Springfield"],"01105":[42.0999,-72.5783,"Springfield"],"01106":[42.0507,-72.5676,"Longmeadow"],"01107":[42.1179,-72.6065,"Springfield"],"01108":[42.0853,-72.5584,"Springfield"],"01109":[42.1145,-72.5543,"Springfield"],"01111":[42.1707,-72.6048,"Springfield"],"01115":[42.1029,-72.5916,"Springfield"],"01116":[42.1707,-72.6048,"Longmeadow"],"01118":[42.0929,-72.5274,"Springfield"],"01119":[42.1247,-72.5121,"Springfield"],"01128":[42.0944,-72.4889,"Springfield"],"01129":[42.1223,-72.4876,"Springfield"],"01133":[42.1,-72.59,"Springfield"],"01138":[42.1707,-72.6048,"Springfield"],"01139":[42.1707,-72.6048,"Springfield"],"01144":[42.1018,-72.5915,"Springfield"],"01151":[42.1532,-72.505,"Indian Orchard"],"01152":[42.1707,-72.6048,"Springfield"],"01195":[42.1,-72.58,"Springfield"],"01199":[42.1199,-72.605,"Springfield"],"01201":[42.4531,-73.2471,"Pittsfield"],"01202":[42.3929,-73.2285,"Pittsfield"],"01203":[42.3929,-73.2285,"Pittsfield"],"01220":[42.6223,-73.1172,"Adams"],"01222":[42.0596,-73.3202,"Ashley Falls"],"01223":[42.3594,-73.1203,"Becket"],"01224":[42.5126,-73.1929,"Berkshire"],"01225":[42.5611,-73.158,"Cheshire"],"01226":[42.475,-73.1603,"Dalton"],"01227":[42.4737,-73.1662,"Dalton"],"01229":[42.2793,-73.3435,"Glendale"],"01230":[42.1959,-73.3607,"Great Barrington"],"01235":[42.4298,-73.0724,"Hinsdale"],"01236":[42.2653,-73.3745,"Housatonic"],"01237":[42.5173,-73.2282,"Lanesborough"],"01238":[42.299,-73.2317,"Lee"],"01240":[42.3642,-73.2713,"Lenox"],"01242":[42.3386,-73.2509,"Lenox Dale"],"01243":[42.3561,-73.0104,"Middlefield"],"01244":[42.1228,-73.254,"Mill River"],"01245":[42.1867,-73.2065,"Monterey"],"01247":[42.6955,-73.08,"North Adams"],"01252":[42.1986,-73.4462,"North Egremont"],"01253":[42.1931,-73.0918,"Otis"],"01254":[42.3784,-73.3645,"Richmond"],"01255":[42.1094,-73.1163,"Sandisfield"],"01256":[42.577,-73.0233,"Savoy"],"01257":[42.1001,-73.3611,"Sheffield"],"01258":[42.1012,-73.4566,"South Egremont"],"01259":[42.078,-73.2609,"Southfield"],"01260":[42.2779,-73.2773,"South Lee"],"01262":[42.301,-73.3223,"Stockbridge"],"01263":[42.3929,-73.2285,"Stockbridge"],"01264":[42.22,-73.1979,"Tyringham"],"01266":[42.3348,-73.3825,"West Stockbridge"],"01267":[42.7089,-73.2036,"Williamstown"],"01270":[42.515,-73.0412,"Windsor"],"01301":[42.6013,-72.6236,"Greenfield"],"01302":[42.5222,-72.6242,"Greenfield"],"01330":[42.5232,-72.811,"Ashfield"],"01331":[42.5959,-72.2267,"Athol"],"01337":[42.6952,-72.5772,"Bernardston"],"01338":[42.5736,-72.8213,"Buckland"],"01339":[42.608,-72.8901,"Charlemont"],"01340":[42.679,-72.7265,"Colrain"],"01341":[42.5138,-72.7025,"Conway"],"01342":[42.5406,-72.6072,"Deerfield"],"01343":[42.6427,-72.9862,"Drury"],"01344":[42.6076,-72.4292,"Erving"],"01346":[42.6853,-72.8391,"Heath"],"01347":[42.5566,-72.5181,"Lake Pleasant"],"01349":[42.582,-72.4926,"Millers Falls"],"01350":[42.7215,-72.9762,"Monroe Bridge"],"01351":[42.5429,-72.5328,"Montague"],"01354":[42.6404,-72.4995,"Gill"],"01355":[42.5146,-72.3062,"New Salem"],"01360":[42.6887,-72.451,"Northfield"],"01364":[42.6129,-72.2924,"Orange"],"01366":[42.4898,-72.1893,"Petersham"],"01367":[42.6953,-72.9258,"Rowe"],"01368":[42.6722,-72.1964,"Royalston"],"01370":[42.6022,-72.7391,"Shelburne Falls"],"01373":[42.4756,-72.6153,"South Deerfield"],"01375":[42.4539,-72.5676,"Sunderland"],"01376":[42.5954,-72.5557,"Turners Falls"],"01378":[42.6671,-72.3397,"Warwick"],"01379":[42.5656,-72.4009,"Wendell"],"01380":[42.5534,-72.3927,"Wendell Depot"],"01420":[42.5796,-71.8031,"Fitchburg"],"01430":[42.6496,-71.9267,"Ashburnham"],"01431":[42.6745,-71.8174,"Ashby"],"01432":[42.5591,-71.5788,"Ayer"],"01434":[42.5385,-71.6115,"Devens"],"01436":[42.5936,-72.0646,"Baldwinville"],"01438":[42.5631,-72.037,"East Templeton"],"01440":[42.574,-71.9898,"Gardner"],"01441":[42.5459,-71.9106,"Westminster"],"01450":[42.6124,-71.5584,"Groton"],"01451":[42.4986,-71.5753,"Harvard"],"01452":[42.4865,-72.0012,"Hubbardston"],"01453":[42.5274,-71.7563,"Leominster"],"01460":[42.5401,-71.4877,"Littleton"],"01462":[42.5884,-71.7266,"Lunenburg"],"01463":[42.6689,-71.5934,"Pepperell"],"01464":[42.5734,-71.6483,"Shirley"],"01467":[42.4871,-71.6131,"Still River"],"01468":[42.546,-72.065,"Templeton"],"01469":[42.6525,-71.6896,"Townsend"],"01470":[42.6112,-71.5745,"Groton"],"01471":[42.6112,-71.5745,"Groton"],"01472":[42.6043,-71.6273,"West Groton"],"01473":[42.5483,-71.9096,"Westminster"],"01474":[42.6678,-71.7522,"West Townsend"],"01475":[42.6789,-72.0475,"Winchendon"],"01477":[42.69,-72.01,"Winchendon Springs"],"01501":[42.2055,-71.8391,"Auburn"],"01503":[42.3844,-71.6356,"Berlin"],"01504":[42.0287,-71.5269,"Blackstone"],"01505":[42.3377,-71.731,"Boylston"],"01506":[42.1991,-72.0989,"Brookfield"],"01507":[42.1379,-71.9664,"Charlton"],"01508":[42.1459,-71.9884,"Charlton City"],"01509":[42.1731,-71.9787,"Charlton Depot"],"01510":[42.4181,-71.6828,"Clinton"],"01515":[42.2193,-72.0481,"East Brookfield"],"01516":[42.0528,-71.7509,"Douglas"],"01517":[42.46,-71.89,"East Princeton"],"01518":[42.1228,-72.1178,"Fiskdale"],"01519":[42.2004,-71.6868,"Grafton"],"01520":[42.342,-71.8414,"Holden"],"01521":[42.0403,-72.1544,"Holland"],"01522":[42.3755,-71.8706,"Jefferson"],"01523":[42.451,-71.6868,"Lancaster"],"01524":[42.237,-71.9188,"Leicester"],"01525":[42.0973,-71.6448,"Linwood"],"01526":[42.0945,-71.7476,"Manchaug"],"01527":[42.1968,-71.7644,"Millbury"],"01529":[42.0331,-71.5798,"Millville"],"01531":[42.3198,-72.1306,"New Braintree"],"01532":[42.3182,-71.6464,"Northborough"],"01534":[42.1494,-71.6564,"Northbridge"],"01535":[42.2665,-72.0821,"North Brookfield"],"01536":[42.2297,-71.7037,"North Grafton"],"01537":[42.1655,-71.886,"North Oxford"],"01538":[42.0876,-71.6412,"North Uxbridge"],"01540":[42.1129,-71.8687,"Oxford"],"01541":[42.4508,-71.8762,"Princeton"],"01542":[42.1997,-71.9069,"Rochdale"],"01543":[42.3762,-71.949,"Rutland"],"01545":[42.2848,-71.7205,"Shrewsbury"],"01546":[42.3648,-71.8969,"Shrewsbury"],"01550":[42.075,-72.0353,"Southbridge"],"01560":[42.176,-71.6927,"South Grafton"],"01561":[42.4435,-71.6861,"South Lancaster"],"01562":[42.2441,-71.9906,"Spencer"],"01564":[42.4354,-71.7752,"Sterling"],"01566":[42.1126,-72.0842,"Sturbridge"],"01568":[42.1756,-71.6032,"Upton"],"01569":[42.0744,-71.6329,"Uxbridge"],"01570":[42.0521,-71.8486,"Webster"],"01571":[42.0489,-71.8932,"Dudley"],"01580":[42.26,-71.61,"Westborough"],"01581":[42.2679,-71.6176,"Westborough"],"01582":[42.26,-71.61,"Westborough"],"01583":[42.3584,-71.7838,"West Boylston"],"01585":[42.2441,-72.1511,"West Brookfield"],"01586":[42.1712,-71.8037,"West Millbury"],"01588":[42.1153,-71.6644,"Whitinsville"],"01590":[42.1266,-71.7552,"Sutton"],"01601":[42.2626,-71.8023,"Worcester"],"01602":[42.2703,-71.8417,"Worcester"],"01603":[42.245,-71.838,"Worcester"],"01604":[42.2541,-71.7746,"Worcester"],"01605":[42.2894,-71.7888,"Worcester"],"01606":[42.311,-71.7958,"Worcester"],"01607":[42.2303,-71.7938,"Worcester"],"01608":[42.2624,-71.8003,"Worcester"],"01609":[42.2826,-71.8277,"Worcester"],"01610":[42.2492,-71.8108,"Worcester"],"01611":[42.2373,-71.875,"Cherry Valley"],"01612":[42.3066,-71.9202,"Paxton"],"01613":[42.2933,-71.802,"Worcester"],"01614":[42.2626,-71.8023,"Worcester"],"01615":[42.2626,-71.8023,"Worcester"],"01653":[42.3648,-71.8969,"Worcester"],"01654":[42.26,-71.8,"Worcester"],"01655":[42.3648,-71.8969,"Worcester"],"01701":[42.3007,-71.4255,"Framingham"],"01702":[42.2822,-71.4339,"Framingham"],"01703":[42.4464,-71.4594,"Framingham"],"01704":[42.4464,-71.4594,"Framingham"],"01705":[42.4464,-71.4594,"Framingham"],"01718":[42.4851,-71.4328,"Acton"],"01719":[42.4914,-71.5177,"Boxborough"],"01720":[42.4751,-71.4483,"Acton"],"01721":[42.2539,-71.4583,"Ashland"],"01730":[42.4843,-71.2768,"Bedford"],"01731":[42.4631,-71.2851,"Hanscom AFB"],"01740":[42.4365,-71.6076,"Bolton"],"01741":[42.5286,-71.3519,"Carlisle"],"01742":[42.4567,-71.3747,"Concord"],"01745":[42.2934,-71.5028,"Fayville"],"01746":[42.2026,-71.4361,"Holliston"],"01747":[42.1268,-71.5376,"Hopedale"],"01748":[42.219,-71.5302,"Hopkinton"],"01749":[42.3918,-71.5609,"Hudson"],"01752":[42.3509,-71.5434,"Marlborough"],"01754":[42.4321,-71.455,"Maynard"],"01756":[42.0967,-71.5499,"Mendon"],"01757":[42.1511,-71.5274,"Milford"],"01760":[42.2875,-71.3574,"Natick"],"01770":[42.2331,-71.3787,"Sherborn"],"01772":[42.2939,-71.532,"Southborough"],"01773":[42.4217,-71.3137,"Lincoln"],"01775":[42.4308,-71.515,"Stow"],"01776":[42.3837,-71.4282,"Sudbury"],"01778":[42.3486,-71.3588,"Wayland"],"01784":[42.2376,-71.562,"Woodville"],"01801":[42.4829,-71.1574,"Woburn"],"01803":[42.5089,-71.2004,"Burlington"],"01805":[42.5048,-71.1956,"Burlington"],"01806":[42.47,-71.15,"Woburn"],"01807":[42.48,-71.15,"Woburn"],"01808":[42.5,-71.12,"Woburn"],"01810":[42.6496,-71.1565,"Andover"],"01812":[42.6472,-71.1842,"Andover"],"01813":[42.4793,-71.1523,"Woburn"],"01815":[42.4793,-71.1523,"Woburn"],"01821":[42.5519,-71.2518,"Billerica"],"01822":[42.5584,-71.2689,"Billerica"],"01824":[42.5911,-71.3556,"Chelmsford"],"01825":[42.5751,-71.0787,"North Reading"],"01826":[42.6764,-71.3186,"Dracut"],"01827":[42.6739,-71.4952,"Dunstable"],"01830":[42.7856,-71.0721,"Haverhill"],"01831":[42.7711,-71.1221,"Haverhill"],"01832":[42.7792,-71.1095,"Haverhill"],"01833":[42.7281,-70.9822,"Georgetown"],"01834":[42.753,-71.027,"Groveland"],"01835":[42.7528,-71.0843,"Haverhill"],"01840":[42.708,-71.1638,"Lawrence"],"01841":[42.7115,-71.167,"Lawrence"],"01842":[42.707,-71.1631,"Lawrence"],"01843":[42.6911,-71.1605,"Lawrence"],"01844":[42.728,-71.181,"Methuen"],"01845":[42.6826,-71.109,"North Andover"],"01850":[42.656,-71.3051,"Lowell"],"01851":[42.6315,-71.3329,"Lowell"],"01852":[42.6344,-71.2983,"Lowell"],"01853":[42.6334,-71.3162,"Lowell"],"01854":[42.6493,-71.3355,"Lowell"],"01860":[42.8346,-71.0047,"Merrimac"],"01862":[42.5757,-71.2902,"North Billerica"],"01863":[42.6347,-71.3908,"North Chelmsford"],"01864":[42.5819,-71.0947,"North Reading"],"01865":[42.5379,-71.2689,"Nutting Lake"],"01866":[42.5293,-71.2281,"Pinehurst"],"01867":[42.528,-71.109,"Reading"],"01876":[42.6028,-71.2232,"Tewksbury"],"01879":[42.6724,-71.4158,"Tyngsboro"],"01880":[42.5009,-71.0685,"Wakefield"],"01885":[42.707,-71.0639,"West Boxford"],"01886":[42.5864,-71.4401,"Westford"],"01887":[42.5581,-71.1723,"Wilmington"],"01888":[42.4793,-71.1523,"Woburn"],"01889":[42.5716,-71.1096,"North Reading"],"01890":[42.453,-71.1441,"Winchester"],"01899":[42.6584,-71.137,"Andover"],"01901":[42.4612,-70.9467,"Lynn"],"01902":[42.4698,-70.942,"Lynn"],"01903":[42.4668,-70.9495,"Lynn"],"01904":[42.4889,-70.9647,"Lynn"],"01905":[42.4694,-70.9728,"Lynn"],"01906":[42.4633,-71.0111,"Saugus"],"01907":[42.4746,-70.9098,"Swampscott"],"01908":[42.4261,-70.9277,"Nahant"],"01910":[42.4548,-70.9747,"Lynn"],"01913":[42.8559,-70.9367,"Amesbury"],"01915":[42.5608,-70.8759,"Beverly"],"01921":[42.6797,-71.0114,"Boxford"],"01922":[42.7568,-70.9351,"Byfield"],"01923":[42.5694,-70.9425,"Danvers"],"01929":[42.6286,-70.7828,"Essex"],"01930":[42.6208,-70.6721,"Gloucester"],"01931":[42.6159,-70.662,"Gloucester"],"01936":[42.6354,-70.8791,"Hamilton"],"01937":[42.5862,-70.9745,"Hathorne"],"01938":[42.6809,-70.8494,"Ipswich"],"01940":[42.5327,-71.0339,"Lynnfield"],"01944":[42.5796,-70.7674,"Manchester"],"01945":[42.4984,-70.8653,"Marblehead"],"01949":[42.5942,-71.013,"Middleton"],"01950":[42.813,-70.8847,"Newburyport"],"01951":[42.7553,-70.8496,"Newbury"],"01952":[42.8507,-70.8588,"Salisbury"],"01960":[42.5326,-70.9612,"Peabody"],"01961":[42.6354,-70.8791,"Peabody"],"01965":[42.5581,-70.8257,"Prides Crossing"],"01966":[42.658,-70.6194,"Rockport"],"01969":[42.7138,-70.907,"Rowley"],"01970":[42.5151,-70.9003,"Salem"],"01971":[42.6354,-70.8791,"Salem"],"01982":[42.6185,-70.8561,"South Hamilton"],"01983":[42.6415,-70.9488,"Topsfield"],"01984":[42.6017,-70.8786,"Wenham"],"01985":[42.7949,-70.9778,"West Newbury"],"02018":[42.1745,-70.8837,"Accord"],"02019":[42.0746,-71.4768,"Bellingham"],"02020":[42.0818,-70.6439,"Brant Rock"],"02021":[42.1645,-71.1355,"Canton"],"02025":[42.2395,-70.8128,"Cohasset"],"02026":[42.2437,-71.1637,"Dedham"],"02027":[42.18,-71.0892,"Dedham"],"02030":[42.2362,-71.2854,"Dover"],"02031":[42.02,-71.17,"East Mansfield"],"02032":[42.1532,-71.2179,"East Walpole"],"02035":[42.0649,-71.2441,"Foxboro"],"02038":[42.0935,-71.4058,"Franklin"],"02040":[42.1793,-70.7495,"Greenbush"],"02041":[42.0696,-70.6491,"Green Harbor"],"02043":[42.2245,-70.8911,"Hingham"],"02044":[42.2418,-70.8898,"Hingham"],"02045":[42.2853,-70.8754,"Hull"],"02047":[42.1428,-70.6935,"Humarock"],"02048":[42.0212,-71.2178,"Mansfield"],"02050":[42.1062,-70.6993,"Marshfield"],"02051":[42.1512,-70.7341,"Marshfield Hills"],"02052":[42.1845,-71.3048,"Medfield"],"02053":[42.1514,-71.4217,"Medway"],"02054":[42.1669,-71.3607,"Millis"],"02055":[42.2404,-70.762,"Minot"],"02056":[42.1177,-71.3269,"Norfolk"],"02059":[42.1432,-70.7703,"North Marshfield"],"02060":[42.219,-70.7856,"North Scituate"],"02061":[42.1596,-70.8217,"Norwell"],"02062":[42.1868,-71.2033,"Norwood"],"02065":[42.0972,-70.6516,"Ocean Bluff"],"02066":[42.2032,-70.7525,"Scituate"],"02067":[42.1094,-71.1759,"Sharon"],"02070":[42.0348,-71.387,"Sheldonville"],"02071":[42.0992,-71.2752,"South Walpole"],"02072":[42.1253,-71.1074,"Stoughton"],"02081":[42.1444,-71.2544,"Walpole"],"02090":[42.2148,-71.2104,"Westwood"],"02093":[42.0617,-71.3396,"Wrentham"],"02108":[42.3576,-71.0684,"Boston"],"02109":[42.36,-71.0545,"Boston"],"02110":[42.3576,-71.0514,"Boston"],"02111":[42.3503,-71.0629,"Boston"],"02112":[42.3584,-71.0598,"Boston"],"02113":[42.3657,-71.056,"Boston"],"02114":[42.3611,-71.0682,"Boston"],"02115":[42.3427,-71.0922,"Boston"],"02116":[42.3492,-71.0768,"Boston"],"02117":[42.3585,-71.058,"Boston"],"02118":[42.3362,-71.0729,"Boston"],"02119":[42.3251,-71.0953,"Roxbury"],"02120":[42.3307,-71.0912,"Roxbury Crossing"],"02121":[42.2973,-71.0745,"Dorchester"],"02122":[42.2973,-71.0745,"Dorchester"],"02123":[42.3389,-70.9196,"Boston"],"02124":[42.2918,-71.0717,"Dorchester Center"],"02125":[42.2973,-71.0745,"Dorchester"],"02126":[42.2739,-71.0939,"Mattapan"],"02127":[42.3347,-71.0375,"South Boston"],"02128":[42.3642,-71.0257,"East Boston"],"02129":[42.3778,-71.0627,"Charlestown"],"02130":[42.3126,-71.1115,"Jamaica Plain"],"02131":[42.2836,-71.1295,"Roslindale"],"02132":[42.2787,-71.1589,"West Roxbury"],"02133":[42.3584,-71.0598,"Boston"],"02134":[42.3535,-71.1329,"Allston"],"02135":[42.3478,-71.1566,"Brighton"],"02136":[42.254,-71.1261,"Hyde Park"],"02137":[42.2404,-71.137,"Readville"],"02138":[42.377,-71.1256,"Cambridge"],"02139":[42.3647,-71.1042,"Cambridge"],"02140":[42.3932,-71.1338,"Cambridge"],"02141":[42.3687,-71.0836,"Cambridge"],"02142":[42.362,-71.083,"Cambridge"],"02143":[42.3829,-71.1028,"Somerville"],"02144":[42.4003,-71.1221,"Somerville"],"02145":[42.3907,-71.0929,"Somerville"],"02148":[42.4291,-71.0605,"Malden"],"02149":[42.4112,-71.0514,"Everett"],"02150":[42.3963,-71.0325,"Chelsea"],"02151":[42.4138,-71.0052,"Revere"],"02152":[42.3763,-70.98,"Winthrop"],"02153":[42.4184,-71.1062,"Medford"],"02155":[42.4173,-71.1087,"Medford"],"02156":[42.4223,-71.1328,"West Medford"],"02163":[42.3253,-71.1122,"Boston"],"02169":[42.2491,-70.9978,"Quincy"],"02170":[42.2671,-71.0186,"Quincy"],"02171":[42.2825,-71.0241,"Quincy"],"02176":[42.4581,-71.0632,"Melrose"],"02180":[42.4828,-71.0978,"Stoneham"],"02184":[42.2093,-70.9963,"Braintree"],"02185":[42.18,-71.0892,"Braintree"],"02186":[42.2537,-71.0771,"Milton"],"02187":[42.2668,-71.0717,"Milton Village"],"02188":[42.2113,-70.9582,"Weymouth"],"02189":[42.214,-70.9203,"East Weymouth"],"02190":[42.1751,-70.9495,"South Weymouth"],"02191":[42.2459,-70.9467,"North Weymouth"],"02196":[42.3584,-71.0598,"Boston"],"02199":[42.3479,-71.0825,"Boston"],"02201":[42.3584,-71.0598,"Boston"],"02203":[42.3615,-71.0604,"Boston"],"02204":[42.3389,-70.9196,"Boston"],"02205":[42.3503,-71.0539,"Boston"],"02206":[42.3389,-70.9196,"Boston"],"02207":[42.35,-71.05,"Boston"],"02210":[42.3489,-71.0465,"Boston"],"02211":[42.3584,-71.0598,"Boston"],"02212":[42.3584,-71.0598,"Boston"],"02215":[42.3471,-71.1027,"Boston"],"02216":[42.34,-71.07,"Boston"],"02217":[42.3389,-70.9196,"Boston"],"02222":[42.3644,-71.0633,"Boston"],"02228":[42.35,-71.06,"East Boston"],"02238":[42.3751,-71.1056,"Cambridge"],"02239":[42.36,-71.1,"Cambridge"],"02241":[42.3584,-71.0598,"Boston"],"02266":[42.3584,-71.0598,"Boston"],"02269":[42.2529,-71.0023,"Quincy"],"02283":[42.3389,-70.9196,"Boston"],"02284":[42.3389,-70.9196,"Boston"],"02293":[42.3584,-71.0598,"Boston"],"02295":[42.35,-71.06,"Boston"],"02297":[42.3584,-71.0598,"Boston"],"02298":[42.3823,-71.0323,"Boston"],"02301":[42.0794,-71.04,"Brockton"],"02302":[42.0847,-71.0002,"Brockton"],"02303":[42.0834,-71.0184,"Brockton"],"02304":[42.0834,-71.0184,"Brockton"],"02305":[42.0834,-71.0184,"Brockton"],"02322":[42.1258,-71.0437,"Avon"],"02324":[41.9773,-70.9723,"Bridgewater"],"02325":[41.9873,-70.9728,"Bridgewater"],"02327":[42.0407,-70.8272,"Bryantville"],"02330":[41.8883,-70.7678,"Carver"],"02331":[41.9705,-70.7014,"Duxbury"],"02332":[42.0399,-70.7163,"Duxbury"],"02333":[42.0315,-70.945,"East Bridgewater"],"02334":[42.0235,-71.1324,"Easton"],"02337":[42.0098,-70.962,"Elmwood"],"02338":[42.0002,-70.8448,"Halifax"],"02339":[42.1214,-70.857,"Hanover"],"02340":[42.1137,-70.8161,"Hanover"],"02341":[42.0616,-70.8651,"Hanson"],"02343":[42.1464,-71.0083,"Holbrook"],"02344":[41.8932,-70.9112,"Middleboro"],"02345":[41.8882,-70.581,"Manomet"],"02346":[41.8884,-70.893,"Middleboro"],"02347":[41.8374,-70.9582,"Lakeville"],"02348":[41.8459,-70.9495,"Lakeville"],"02349":[41.8932,-70.9112,"Middleboro"],"02350":[42.0185,-70.8475,"Monponsett"],"02351":[42.1167,-70.9543,"Abington"],"02355":[41.9169,-70.8013,"North Carver"],"02356":[42.059,-71.1123,"North Easton"],"02357":[42.0645,-71.0871,"North Easton"],"02358":[42.0932,-70.7925,"North Pembroke"],"02359":[42.0621,-70.8044,"Pembroke"],"02360":[41.9104,-70.642,"Plymouth"],"02361":[41.9705,-70.7014,"Plymouth"],"02362":[41.9584,-70.6673,"Plymouth"],"02364":[41.995,-70.741,"Kingston"],"02366":[41.8501,-70.7044,"South Carver"],"02367":[41.9655,-70.8046,"Plympton"],"02368":[42.1736,-71.0514,"Randolph"],"02370":[42.1293,-70.9133,"Rockland"],"02375":[42.0257,-71.0988,"South Easton"],"02379":[42.0255,-71.0161,"West Bridgewater"],"02381":[41.9316,-70.5611,"White Horse Beach"],"02382":[42.0816,-70.9381,"Whitman"],"02420":[42.4563,-71.2167,"Lexington"],"02421":[42.4426,-71.2265,"Lexington"],"02445":[42.3259,-71.1341,"Brookline"],"02446":[42.3431,-71.123,"Brookline"],"02447":[42.3329,-71.1162,"Brookline Village"],"02451":[42.3986,-71.2451,"Waltham"],"02452":[42.3943,-71.218,"Waltham"],"02453":[42.3654,-71.2317,"Waltham"],"02454":[42.3567,-71.2505,"Waltham"],"02455":[42.3621,-71.2055,"North Waltham"],"02456":[42.4464,-71.4594,"New Town"],"02457":[42.2987,-71.2595,"Babson Park"],"02458":[42.3528,-71.1875,"Newton"],"02459":[42.3341,-71.1833,"Newton Center"],"02460":[42.352,-71.2084,"Newtonville"],"02461":[42.3168,-71.2084,"Newton Highlands"],"02462":[42.3299,-71.2562,"Newton Lower Falls"],"02464":[42.3129,-71.2195,"Newton Upper Falls"],"02465":[42.3492,-71.2267,"West Newton"],"02466":[42.3441,-71.248,"Auburndale"],"02467":[42.3164,-71.1612,"Chestnut Hill"],"02468":[42.3271,-71.2315,"Waban"],"02471":[42.3709,-71.1828,"Watertown"],"02472":[42.37,-71.1773,"Watertown"],"02474":[42.4202,-71.1565,"Arlington"],"02475":[42.4204,-71.1801,"Arlington Heights"],"02476":[42.4162,-71.1752,"Arlington"],"02477":[42.3709,-71.1828,"Watertown"],"02478":[42.3959,-71.1787,"Belmont"],"02479":[42.3876,-71.1828,"Waverley"],"02481":[42.3106,-71.2747,"Wellesley Hills"],"02482":[42.2945,-71.2992,"Wellesley"],"02492":[42.2798,-71.2501,"Needham"],"02493":[42.3589,-71.3001,"Weston"],"02494":[42.2945,-71.2328,"Needham Heights"],"02495":[42.3626,-71.2023,"Nonantum"],"02532":[41.7455,-70.5905,"Buzzards Bay"],"02534":[41.6694,-70.6234,"Cataumet"],"02535":[41.3575,-70.7416,"Chilmark"],"02536":[41.5968,-70.5671,"East Falmouth"],"02537":[41.7283,-70.44,"East Sandwich"],"02538":[41.7682,-70.6532,"East Wareham"],"02539":[41.3889,-70.5339,"Edgartown"],"02540":[41.5648,-70.6217,"Falmouth"],"02541":[41.5515,-70.6148,"Falmouth"],"02542":[41.6531,-70.5537,"Buzzards Bay"],"02543":[41.5263,-70.6643,"Woods Hole"],"02552":[41.3798,-70.6431,"Menemsha"],"02553":[41.7196,-70.612,"Monument Beach"],"02554":[41.2725,-70.0932,"Nantucket"],"02556":[41.6417,-70.623,"North Falmouth"],"02557":[41.4543,-70.562,"Oak Bluffs"],"02558":[41.7476,-70.6582,"Onset"],"02559":[41.6881,-70.6105,"Pocasset"],"02561":[41.7703,-70.5337,"Sagamore"],"02562":[41.7933,-70.5196,"Sagamore Beach"],"02563":[41.7113,-70.4775,"Sandwich"],"02564":[41.2639,-69.9626,"Siasconset"],"02565":[41.63,-70.64,"Silver Beach"],"02568":[41.45,-70.5937,"Vineyard Haven"],"02571":[41.7541,-70.7116,"Wareham"],"02573":[41.45,-70.6,"West Chop"],"02574":[41.6039,-70.6382,"West Falmouth"],"02575":[41.4213,-70.6428,"West Tisbury"],"02576":[41.7796,-70.7642,"West Wareham"],"02584":[41.2778,-70.046,"Nantucket"],"02601":[41.6601,-70.2967,"Hyannis"],"02630":[41.6983,-70.3001,"Barnstable"],"02631":[41.7492,-70.0699,"Brewster"],"02632":[41.6606,-70.3532,"Centerville"],"02633":[41.6889,-69.9722,"Chatham"],"02634":[41.6487,-70.3481,"Centerville"],"02635":[41.6243,-70.4364,"Cotuit"],"02636":[41.64,-70.34,"Centerville"],"02637":[41.7014,-70.2772,"Cummaquid"],"02638":[41.7322,-70.1911,"Dennis"],"02639":[41.6649,-70.1327,"Dennis Port"],"02641":[41.7426,-70.162,"East Dennis"],"02642":[41.8408,-69.9849,"Eastham"],"02643":[41.7843,-69.962,"East Orleans"],"02644":[41.6827,-70.5143,"Forestdale"],"02645":[41.7008,-70.0579,"Harwich"],"02646":[41.6703,-70.0722,"Harwich Port"],"02647":[41.635,-70.3063,"Hyannis Port"],"02648":[41.6703,-70.4163,"Marstons Mills"],"02649":[41.6181,-70.4854,"Mashpee"],"02650":[41.703,-69.9666,"North Chatham"],"02651":[41.8243,-69.9818,"North Eastham"],"02652":[42.0338,-70.0875,"North Truro"],"02653":[41.7792,-69.9822,"Orleans"],"02655":[41.63,-70.3837,"Osterville"],"02657":[42.0534,-70.1865,"Provincetown"],"02659":[41.6801,-70.0241,"South Chatham"],"02660":[41.7097,-70.1585,"South Dennis"],"02661":[41.6862,-70.0329,"South Harwich"],"02662":[41.7567,-69.9841,"South Orleans"],"02663":[41.9182,-69.9953,"South Wellfleet"],"02664":[41.6739,-70.1949,"South Yarmouth"],"02666":[41.9988,-70.0564,"Truro"],"02667":[41.9289,-70.0186,"Wellfleet"],"02668":[41.7002,-70.372,"West Barnstable"],"02669":[41.6812,-69.9911,"West Chatham"],"02670":[41.6626,-70.1681,"West Dennis"],"02671":[41.6694,-70.1135,"West Harwich"],"02672":[41.6356,-70.3233,"West Hyannisport"],"02673":[41.6614,-70.2363,"West Yarmouth"],"02675":[41.7051,-70.227,"Yarmouth Port"],"02702":[41.7975,-71.0607,"Assonet"],"02703":[41.9296,-71.3009,"Attleboro"],"02712":[41.9487,-71.2259,"Chartley"],"02713":[41.4218,-70.9313,"Cuttyhunk"],"02714":[41.5766,-71.0106,"Dartmouth"],"02715":[41.8125,-71.1427,"Dighton"],"02717":[41.7635,-70.9677,"East Freetown"],"02718":[41.8736,-71.0192,"East Taunton"],"02719":[41.6409,-70.8896,"Fairhaven"],"02720":[41.7182,-71.14,"Fall River"],"02721":[41.6883,-71.1574,"Fall River"],"02722":[41.7015,-71.155,"Fall River"],"02723":[41.6926,-71.1332,"Fall River"],"02724":[41.685,-71.1748,"Fall River"],"02725":[41.7223,-71.178,"Somerset"],"02726":[41.756,-71.1492,"Somerset"],"02738":[41.7095,-70.7613,"Marion"],"02739":[41.6618,-70.8164,"Mattapoisett"],"02740":[41.6347,-70.9372,"New Bedford"],"02741":[41.6362,-70.9342,"New Bedford"],"02742":[41.6362,-70.9342,"New Bedford"],"02743":[41.6997,-70.9087,"Acushnet"],"02744":[41.6127,-70.9167,"New Bedford"],"02745":[41.6913,-70.9355,"New Bedford"],"02746":[41.66,-70.9324,"New Bedford"],"02747":[41.6338,-70.9958,"North Dartmouth"],"02748":[41.5665,-70.9843,"South Dartmouth"],"02760":[41.9775,-71.3298,"North Attleboro"],"02761":[41.9834,-71.3328,"North Attleboro"],"02762":[42.0124,-71.3275,"Plainville"],"02763":[41.9726,-71.3082,"Attleboro Falls"],"02764":[41.8529,-71.1485,"North Dighton"],"02766":[41.9718,-71.1894,"Norton"],"02767":[41.9324,-71.0469,"Raynham"],"02768":[41.7562,-71.0671,"Raynham Center"],"02769":[41.8515,-71.2545,"Rehoboth"],"02770":[41.7591,-70.8523,"Rochester"],"02771":[41.8378,-71.3224,"Seekonk"],"02777":[41.7473,-71.2122,"Swansea"],"02779":[41.8353,-71.0765,"Berkley"],"02780":[41.905,-71.1026,"Taunton"],"02783":[41.7562,-71.0671,"Taunton"],"02790":[41.6114,-71.0818,"Westport"],"02791":[41.5223,-71.0745,"Westport Point"],"05501":[42.6472,-71.1842,"Andover"],"05544":[42.6472,-71.1842,"Andover"]};
+
+// ---------- State (the data the app is holding right now) ----------
+let listings = [];        // every place we pulled
+let origin = null;        // the spot the person typed: { lat, lng, label }
+let markers = [];         // the pins currently on the map
+
+const $ = id => document.getElementById(id);
+const typeOf = key => TYPES.find(t => t.key === key) || { key, label: key.replace(/_/g, " "), color: "#555", on: true };
+
+// ---------- OUTPUT part 1: the map ----------
+// If the map library (Leaflet, which defines "L") failed to load, keep going without a map: the list still works.
+const map = typeof L !== "undefined" ? L.map("map").setView([42.2, -71.7], 8) : null;   // start zoomed out on Massachusetts
+if (!map) { $("map").style.padding = "20px"; $("map").textContent = "The map could not load here. The list still works. Download this file and open it in your browser to see the map."; }
+// Map tiles = the small square images that make up the map background. Two free sources, in case one is down.
+if (map) {
+  const esri = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}", {
+    maxZoom: 19, attribution: "Tiles &copy; Esri and its data providers" });
+  const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' });
+  esri.addTo(map);
+  L.control.layers({ "Streets (Esri)": esri, "OpenStreetMap": osm }, null, { collapsed: false, position: "topright" }).addTo(map);
+  let failed = 0;                                          // if the first source keeps failing, switch to the second
+  esri.on("tileerror", () => { if (++failed === 4 && map.hasLayer(esri)) { map.removeLayer(esri); osm.addTo(map); } });
+}
+let originPin = null;
+
+// ---------- INPUT part 1: pull the listings ----------
+// "fetch" asks another computer for data. "await" waits for the answer.
+async function pullType(type) {
+  const rows = [];
+  for (let page = 1; page <= 5; page++) {                 // the feed gives at most 1000 rows per page
+    const res = await fetch(`${API}?page=${page}&limit=1000&format=json&state=MA&type=${type}`);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    const batch = data.resources || [];
+    rows.push(...batch);
+    if (batch.length < 1000) break;
+  }
+  return rows;
+}
+async function pullAll() {
+  const results = await Promise.allSettled(TYPES.map(t => pullType(t.key)));
+  const must = results[TYPES.findIndex(t => t.required)];
+  if (must.status !== "fulfilled" || !must.value.length) throw new Error("could not pull pantries");
+  return results.flatMap(r => r.status === "fulfilled" ? r.value : []);
+}
+// Clean each row into the same shape, and drop rows with no usable location.
+function clean(rows) {
+  const seen = new Set();
+  return rows.map(r => ({
+    id: String(r.id), name: (r.name || "").trim(), type: (r.resource_type || "").trim(),
+    address: [r.address, r.city, r.state, r.zip].filter(Boolean).join(", "),
+    lat: parseFloat(r.lat), lng: parseFloat(r.lng), phone: (r.phone || "").trim(), website: (r.website || "").trim(),
+    hours: hoursText(r), verified: (r.last_verified_date || "").slice(0, 10)
+  })).filter(p => p.name && isFinite(p.lat) && isFinite(p.lng) && p.lat > 41 && p.lat < 43.2 && p.lng > -73.7 && p.lng < -69.7
+               && TYPES.some(t => t.key === p.type) && !seen.has(p.id) && seen.add(p.id));
+}
+function hoursText(r) {
+  let h = r.hours_json;
+  try { if (typeof h === "string") h = JSON.parse(h); } catch (e) { h = null; }
+  if (h && typeof h === "object") {
+    const parts = Object.keys(h).map(k => k + ": " + (typeof h[k] === "string" ? h[k] : JSON.stringify(h[k]))).filter(s => s.length < 80);
+    if (parts.length) return parts.join(" · ");
+  }
+  return (r.hours_fragment || r.hours_note || "").toString().trim();
+}
+
+// Backup path: read a file the person saved by hand (JSON or CSV).
+function parseCSV(text) {
+  const rows = []; let row = [], cell = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (c === '"') q = false; else cell += c; }
+    else if (c === '"') q = true;
+    else if (c === ",") { row.push(cell); cell = ""; }
+    else if (c === "\n" || c === "\r") { if (c === "\r" && text[i + 1] === "\n") i++; row.push(cell); cell = ""; if (row.length > 1) rows.push(row); row = []; }
+    else cell += c;
+  }
+  if (cell || row.length) { row.push(cell); if (row.length > 1) rows.push(row); }
+  const head = rows.shift() || [];
+  return rows.map(r => Object.fromEntries(head.map((h, i) => [h.trim(), r[i]])));
+}
+function parseFile(text) {
+  const t = text.trim();
+  if (t[0] === "{" || t[0] === "[") { const j = JSON.parse(t); return Array.isArray(j) ? j : (j.resources || []); }
+  return parseCSV(t);
+}
+
+// ---------- INPUT part 2: the place the person typed ----------
+const TOWNS = [...new Set(Object.values(ZIPS).map(z => z[2]))];      // every town name, once
+const SHORT = { so: "south", no: "north", n: "north", s: "south", e: "east", w: "west" };   // "So. Boston" -> "south boston"
+
+// Normalize = put typed text into one standard form so small differences don't matter:
+// lowercase, drop periods and commas, squeeze runs of spaces into one, drop a trailing "MA", expand short words.
+function tidy(text) {
+  return text.toLowerCase().replace(/[.,]/g, " ").replace(/\s+/g, " ").trim()
+    .replace(/ (ma|mass|massachusetts)$/, "")
+    .split(" ").map(w => SHORT[w] || w).join(" ");
+}
+// Median = the middle value once sorted. Unlike the average, one far-off zip (like a PO box zip) can't drag it away.
+function median(nums) {
+  const s = [...nums].sort((a, b) => a - b), m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+function findPlace(text) {
+  const zip = (text.match(/\b\d{5}\b/) || [])[0];
+  if (zip && ZIPS[zip]) return { lat: ZIPS[zip][0], lng: ZIPS[zip][1], label: zip + " (" + ZIPS[zip][2] + ")" };
+  if (zip) return null;
+  const town = tidy(text);
+  const hits = Object.values(ZIPS).filter(z => z[2].toLowerCase() === town);
+  if (!hits.length) return null;
+  return { lat: median(hits.map(z => z[0])), lng: median(hits.map(z => z[1])), label: hits[0][2] };
+}
+
+// "Did you mean": edit distance = how many single-letter changes (add, remove, swap) turn one word into another.
+// "roslindal" -> "roslindale" is 1 change, so it's a close guess.
+function editDistance(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++)
+    for (let j = 1; j <= b.length; j++)
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return d[a.length][b.length];
+}
+function suggest(text) {
+  const q = tidy(text);
+  if (q.length < 3 || /\d/.test(q)) return [];
+  const allowed = Math.max(2, Math.floor(q.length / 4));              // longer names get a little more slack
+  return TOWNS.map(t => { const l = t.toLowerCase(); return { t, score: l.startsWith(q) ? 0 : editDistance(q, l) }; })
+    .filter(x => x.score <= allowed)
+    .sort((a, b) => a.score - b.score || a.t.localeCompare(b.t))
+    .slice(0, 3).map(x => x.t);
+}
+
+// ---------- PROCESS: distance and sorting ----------
+// The haversine formula: straight-line distance between two points on a globe, in miles.
+function miles(lat1, lng1, lat2, lng2) {
+  const rad = d => d * Math.PI / 180, R = 3958.8;
+  const a = Math.sin(rad(lat2 - lat1) / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(rad(lng2 - lng1) / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+function nearest() {
+  const wanted = new Set(TYPES.filter(t => t.on).map(t => t.key));
+  return listings.filter(p => wanted.has(p.type))
+    .map(p => Object.assign({}, p, { miles: miles(origin.lat, origin.lng, p.lat, p.lng) }))
+    .sort((a, b) => a.miles - b.miles)
+    .slice(0, MAX_RESULTS);
+}
+
+// ---------- OUTPUT part 2: the list and the pins ----------
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function link(text, href) { const a = el("a", "", text); a.href = href; a.target = "_blank"; a.rel = "noopener"; return a; }
+function show() {
+  const list = $("list"); list.textContent = "";
+  markers.forEach(m => m.remove()); markers = [];
+  if (!listings.length) return;
+  if (!origin) { $("status").className = ""; $("status").textContent = listings.length.toLocaleString() + " places loaded. Type a zip code or town to see the nearest ones."; return; }
+  const found = nearest();
+  $("status").className = "";
+  $("status").textContent = found.length ? "Nearest " + found.length + " to " + origin.label + ". Call first to confirm hours." : "Nothing found. Try turning on more types.";
+  if (originPin) originPin.remove();
+  if (map) originPin = L.marker([origin.lat, origin.lng]).addTo(map).bindPopup("You searched: " + origin.label);
+  found.forEach((p, i) => {
+    const t = typeOf(p.type);
+    const li = el("li"); li.id = "item-" + p.id;
+    const row = el("div", "row1"); row.append(el("span", "name", p.name), el("span", "dist", p.miles.toFixed(1) + " mi")); li.append(row);
+    const badge = el("div", "badge", t.label.split(" (")[0]); badge.style.color = t.color; li.append(badge);
+    li.append(el("div", "meta", p.address));
+    li.append(el("div", "meta", p.hours ? "Hours: " + p.hours : "Hours not listed"));
+    const links = el("div", "links");
+    if (p.phone) links.append(link(p.phone, "tel:" + p.phone.replace(/[^\d+]/g, "")));
+    if (/^https?:\/\//i.test(p.website)) links.append(link("Website", p.website));
+    links.append(link("Directions", "https://www.google.com/maps/dir/?api=1&destination=" + p.lat + "," + p.lng));
+    li.append(links);
+    if (p.verified) li.append(el("div", "meta", "Last checked by the source: " + p.verified));
+    const pin = map ? L.circleMarker([p.lat, p.lng], { radius: 8, color: "#fff", weight: 2, fillColor: t.color, fillOpacity: .95 }).addTo(map) : null;
+    if (pin) pin.bindPopup(el("b", "", p.name).outerHTML + "<br>" + el("span", "", p.address).outerHTML);
+    const select = fromMap => {
+      document.querySelectorAll("#list li.on").forEach(x => x.classList.remove("on")); li.classList.add("on");
+      if (fromMap) li.scrollIntoView({ block: "nearest" }); else if (pin) { map.setView([p.lat, p.lng], Math.max(map.getZoom(), 14)); pin.openPopup(); }
+    };
+    li.addEventListener("click", e => { if (!e.target.closest("a")) select(false); });
+    if (pin) { pin.on("click", () => select(true)); markers.push(pin); }
+    list.append(li);
+  });
+  const near = found.slice(0, 8).map(p => [p.lat, p.lng]).concat([[origin.lat, origin.lng]]);
+  if (map) map.fitBounds(near, { padding: [40, 40], maxZoom: 15 });
+}
+
+// ---------- Controls ----------
+TYPES.forEach(t => {
+  const lab = el("label"), box = el("input"); box.type = "checkbox"; box.checked = t.on; box.id = "type-" + t.key;
+  const dot = el("span", "dot"); dot.style.background = t.color;
+  box.addEventListener("change", () => { t.on = box.checked; show(); });
+  lab.append(box, dot, document.createTextNode(t.label)); $("types").append(lab);
+});
+$("where").addEventListener("submit", e => {
+  e.preventDefault();
+  const place = findPlace($("place").value);
+  if (!place) {
+    const st = $("status"), opts = suggest($("place").value);
+    st.className = "warn";
+    if (!opts.length) { st.textContent = "That isn't a Massachusetts zip code or town this app knows. Try a 5-digit zip."; return; }
+    st.textContent = "Couldn't find that town. Did you mean ";
+    opts.forEach((t, i) => {
+      const a = el("a", "", t); a.href = "#";
+      a.addEventListener("click", ev => { ev.preventDefault(); $("place").value = t; $("where").requestSubmit(); });
+      st.append(i ? (i === opts.length - 1 ? " or " : ", ") : "", a);
+    });
+    st.append("?");
+    return;
+  }
+  origin = place; try { localStorage.setItem("fff-place", $("place").value); } catch (e) {}
+  show();
+});
+$("file").addEventListener("change", async e => {
+  let rows = [];
+  for (const f of e.target.files) { try { rows = rows.concat(parseFile(await f.text())); } catch (err) {} }
+  const got = clean(rows);
+  if (!got.length) { $("status").className = "warn"; $("status").textContent = "That file didn't contain listings this app can read."; return; }
+  listings = got; $("manual").hidden = true; show();
+});
+$("manualLink").href = API + "?page=1&limit=1000&format=csv&state=MA&type=food_pantry";
+
+// ---------- Start ----------
+async function start() {
+  try { const last = localStorage.getItem("fff-place"); if (last) { $("place").value = last; origin = findPlace(last); } } catch (e) {}
+  try {                                                    // use the saved copy if it is less than a day old
+    const c = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
+    if (c && Date.now() - c.at < CACHE_HOURS * 3600e3 && c.rows.length) { listings = c.rows; show(); return; }
+  } catch (e) {}
+  try {
+    listings = clean(await pullAll());
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify({ at: Date.now(), rows: listings })); } catch (e) {}
+    show();
+  } catch (err) {
+    $("manual").hidden = false; $("status").className = "warn";
+    $("status").textContent = "No listings loaded yet.";
+  }
+}
+start();
+</script>
+</body>
+</html>
